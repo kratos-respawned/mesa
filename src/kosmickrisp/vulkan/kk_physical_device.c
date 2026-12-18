@@ -187,7 +187,12 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_image_view_min_lod = pdev->info.gpu_apple_family >= 11 ||
                                 KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),
       .EXT_load_store_op_none = true,
-      .EXT_map_memory_placed = true,
+      /* Kills CrossOver wow64 winevulkan's eager host-import fallback, which
+       * otherwise carves every mappable allocation out of the 32-bit guest
+       * address space for its whole lifetime (GTA IV exhausted its 4 GiB and
+       * crashed). KK_ENABLE_PLACED_MAPS=0 to disable for debugging. */
+      .EXT_map_memory_placed =
+         debug_get_bool_option("KK_ENABLE_PLACED_MAPS", true),
       .EXT_memory_budget = true,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -205,6 +210,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #ifdef KK_USE_WSI_PLATFORM
       .EXT_swapchain_maintenance1 = true,
 #endif
+      .EXT_transform_feedback = true,
       .EXT_vertex_attribute_robustness = true,
 
       .GOOGLE_decorate_string = true,
@@ -233,6 +239,8 @@ kk_get_device_features(
       .depthClamp = true,
       .drawIndirectFirstInstance = true,
       .dualSrcBlend = true,
+      /* Metal supports wireframe via MTLTriangleFillModeLines. */
+      .fillModeNonSolid = true,
       .fragmentStoresAndAtomics = true,
       .fullDrawIndexUint32 = true,
       .geometryShader = true,
@@ -478,9 +486,9 @@ kk_get_device_features(
       .minLod = supported_extensions->EXT_image_view_min_lod,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = true,
+      .memoryMapPlaced = supported_extensions->EXT_map_memory_placed,
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = true,
+      .memoryUnmapReserve = supported_extensions->EXT_map_memory_placed,
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
@@ -512,6 +520,10 @@ kk_get_device_features(
       .shaderSharedFloat32Atomics = true,
       .shaderSharedFloat32AtomicAdd =
          info->msl_version >= MTL_LANGUAGE_VERSION_4_1,
+
+      /* VK_EXT_transform_feedback */
+      .transformFeedback = true,
+      .geometryStreams = true,
 
       /* VK_EXT_vertex_attribute_robustness */
       .vertexAttributeRobustness = true,
@@ -889,7 +901,7 @@ kk_get_device_properties(
       .maxTransformFeedbackBufferDataSize = 512,
       .maxTransformFeedbackBufferDataStride = 2048,
       .transformFeedbackQueries = true,
-      .transformFeedbackStreamsLinesTriangles = false,
+      .transformFeedbackStreamsLinesTriangles = true,
       .transformFeedbackRasterizationStreamSelect = true,
       .transformFeedbackDraw = true,
 
@@ -1216,6 +1228,17 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
       .used = kk_get_sysmem_heap_used,
    };
 
+   /* Device-local-only type for optimal/tiled images. KK can only create a
+    * tiled Metal texture from a real MTLHeap, which it allocates for normal
+    * (non-imported) memory. This type has no HOST_VISIBLE bit, so Wine's
+    * winevulkan will not host-import it (it only imports mappable memory) —
+    * keeping optimal images out of host-imported memory, which has no heap. */
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
+
+   /* Host-visible type for mappable buffers and linear images (buffer-backed). */
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |

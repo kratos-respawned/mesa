@@ -80,6 +80,13 @@ kk_GetMemoryHostPointerPropertiesEXT(
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
+   /* Imported host memory is backed by a no-copy MTLBuffer (no MTLHeAP), so
+    * strictly only HOST_VISIBLE types make sense here. But CrossOver's wow64
+    * winevulkan host-imports allocations regardless of their memory type and
+    * treats a type excluded from this mask as an allocation failure, so
+    * restricting the mask hangs the guest at swapchain setup. Keep all types
+    * advertised — heap-requiring resources are already kept out of imported
+    * memory by the image-side memoryTypeBits exclusion. */
    pMemoryHostPointerProperties->memoryTypeBits =
       BITFIELD_MASK(pdev->mem_type_count);
 
@@ -131,12 +138,26 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
          kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
       } else if (import_host) {
-         /* We can't create a heap from a host pointer. The imported memory will
-          * only be usable for buffers */
+         /* The imported host pointer becomes a no-copy buffer. Optimal images
+          * are kept out of host-visible memory types (see image memory
+          * requirements), so this memory only backs buffers and linear images,
+          * which do not need a heap. */
          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
          kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
+      }
+
+      /* Metal rejects imports that violate its constraints (no-copy buffers
+       * need page-aligned pointer and page-multiple length) by returning nil.
+       * Fail the allocation instead of propagating a nil buffer into every
+       * later gpu-address/contents query. */
+      if (mem->bo->map == NULL) {
+         FREE(mem->bo);
+         mem->bo = NULL;
+         result = vk_errorf(&dev->vk.base, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                            "failed to import external memory into Metal");
+         goto fail_alloc;
       }
 
       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);

@@ -1715,7 +1715,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
       nir_shader *count = NULL, *rast = NULL, *pre = NULL;
       NIR_PASS(_, main, poly_nir_lower_gs, &count, &rast, &pre,
-               &shader->gs_info);
+               &shader->gs_info, false);
 
       assert(!pre || pre->info.stage == MESA_SHADER_COMPUTE);
       panvk_nir_make_compute_shader(count);
