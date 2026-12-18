@@ -16,6 +16,8 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
+#include "util/u_atomic.h"
+
 #include "vk_enum_defines.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
@@ -107,9 +109,11 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
    }
 
-   /* We disable A8 format due to lower blend pass issues */
-   if (va_format->color && tiling != VK_IMAGE_TILING_LINEAR &&
-       vk_format != VK_FORMAT_A8_UNORM) {
+   /* We disable A8 format due to lower blend pass issues. Linear (buffer
+    * backed) textures can be render targets in Metal too: dma-buf sharing in
+    * virtual machines (virglrenderer on macOS) needs renderable linear images.
+    */
+   if (va_format->color && vk_format != VK_FORMAT_A8_UNORM) {
       features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
       features |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       // TODO_KOSMICKRISP Support snorm formats once the following spec issue is
@@ -322,15 +326,13 @@ kk_GetPhysicalDeviceImageFormatProperties2(
        pImageFormatInfo->type == VK_IMAGE_TYPE_3D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* TODO_KOSMICKRISP Linear images cannot be used as color attachments as long
-    * as input attachments are changed to arrays. Vulkan specifies that any
-    * image format supporting the color attachment feature also supports being
-    * used as an input attachment, and Metal disallows arrays for linear
-    * textures.
+   /* Linear (buffer-backed) textures are 2D only, input attachments are 2D
+    * arrays: a linear plane gets a 2D texture and a 2D array view of it (see
+    * kk_image_plane_create_texture), so linear images can be input attachments.
+    * Depth/stencil formats have no linear support in Metal.
     */
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
-       (all_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+       (all_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
@@ -450,14 +452,10 @@ kk_GetPhysicalDeviceImageFormatProperties2(
          ext_mem_props = &kk_mtlheap_mem_props;
          break;
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
-      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
-         if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
-            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
-                             "host memory import image must be linear");
-         }
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
+         /* Tiled images get a private heap when bound (kk_image_plane_bind) */
          ext_mem_props = &kk_host_mem_props;
          break;
-      }
       default:
          /* From the Vulkan 1.3.256 spec:
           *
@@ -613,6 +611,31 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
                            width_scale, height_scale,
                            &image->planes[plane].layout);
+   }
+
+   /* virglrenderer (Venus on macOS) emulates dma-bufs with LINEAR host images
+    * and keeps the importer's VkImageDrmFormatModifierExplicitCreateInfoEXT
+    * chained: the image must use the exporter's row pitch, or the shared
+    * memory is read with the wrong stride.
+    */
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (explicit_info && pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
+      struct kk_image_layout *layout = &image->planes[0].layout;
+      const VkSubresourceLayout *plane_layout = &explicit_info->pPlaneLayouts[0];
+      const uint64_t row_B =
+         util_format_get_stride(layout->format.pipe, layout->width_px);
+      if (image->plane_count != 1 ||
+          explicit_info->drmFormatModifierPlaneCount != 1 ||
+          plane_layout->offset != 0 || plane_layout->rowPitch < row_B ||
+          plane_layout->rowPitch > UINT32_MAX ||
+          plane_layout->rowPitch % layout->align_B)
+         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      layout->linear_stride_B = plane_layout->rowPitch;
+      layout->layer_stride_B = plane_layout->rowPitch * layout->height_px;
+      layout->size_B = layout->layer_stride_B;
+      layout->level_offsets_B[1] = layout->layer_stride_B;
    }
 
    return VK_SUCCESS;
@@ -886,9 +909,32 @@ kk_image_plane_create_texture(struct kk_image_plane *plane,
    uint64_t mem_offset_B = plane->mem_offset_B + offset_B;
 
    /* Linear textures in Metal need to be allocated through a buffer... */
-   if (plane->layout.linear)
-      return mtl_new_texture_with_descriptor_linear(plane->mem->bo->map, layout,
-                                                    mem_offset_B);
+   if (plane->layout.linear) {
+      /* Metal requires buffer-backed textures to be plain 2D, so a linear
+       * array layout gets a 2D texture and an array view of it. */
+      if (layout->type != MTL_TEXTURE_TYPE_2D_ARRAY || layout->layers != 1)
+         return mtl_new_texture_with_descriptor_linear(plane->mem->bo->map,
+                                                       layout, mem_offset_B);
+
+      struct kk_image_layout layout_2d = *layout;
+      layout_2d.type = MTL_TEXTURE_TYPE_2D;
+      mtl_texture *texture = mtl_new_texture_with_descriptor_linear(
+         plane->mem->bo->map, &layout_2d, mem_offset_B);
+      if (!texture)
+         return NULL;
+
+      const struct kk_view_layout view_layout = {
+         .view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+         .sample_count_sa = 1,
+         .format.pipe = layout->format.pipe,
+         .format.mtl = layout->format.mtl,
+         .num_levels = 1,
+         .array_len = 1,
+      };
+      mtl_texture *view = mtl_new_texture_view_with(texture, &view_layout, false);
+      mtl_release(texture);
+      return view;
+   }
 
    return mtl_new_texture_with_descriptor(plane->mem->bo->mtl_handle, layout,
                                           mem_offset_B);
@@ -904,7 +950,20 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
                                &plane_align_B);
    *offset_B = align64(*offset_B, plane_align_B);
 
-   assert(plane->layout.linear || mem->bo->mtl_handle);
+   /* Memory imported from a host pointer has no heap, which tiled textures
+    * need. Give it a private heap of its size on the first tiled bind: tiled
+    * contents are opaque to the host, so they needn't live in the imported
+    * pages. Binds may race, so only one heap is kept. */
+   if (!plane->layout.linear && !mem->bo->mtl_handle) {
+      mtl_heap *heap =
+         mtl_new_heap(dev->mtl_handle, mem->bo->size_B, KK_MTL_RESOURCE_OPTIONS);
+      if (!heap)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      if (p_atomic_cmpxchg_ptr(&mem->bo->mtl_handle, NULL, heap) == NULL)
+         kk_device_add_heap_to_residency_set(dev, heap);
+      else
+         mtl_release(heap);
+   }
 
    plane->mem = mem;
    plane->mem_offset_B = *offset_B;
